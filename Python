@@ -1,0 +1,325 @@
+"""
+OpenOMB Anomalous Apportionment Flagging Tool
+----------------------------------------------
+Pulls apportionment files from the OpenOMB API and flags
+anomalous patterns into a color-coded Excel spreadsheet.
+ 
+Usage:
+    python openomb_flags.py
+ 
+Output:
+    openomb_flags.xlsx  (in same directory)
+ 
+Config:
+    Edit the CONFIG block below before running.
+"""
+ 
+import requests
+import time
+import re
+from datetime import datetime
+from openpyxl import Workbook
+from openpyxl.styles import Font, PatternFill, Alignment, PatternFill, Border, Side
+from openpyxl.utils import get_column_letter
+ 
+# ── CONFIG ────────────────────────────────────────────────────────────────────
+BASE_URL      = "https://openomb.com"   # Change if the API is hosted elsewhere
+YEAR          = 2026
+AGENCY_BUREAU = None
+MAX_PAGES     = 40      # How many pages of results to pull (50 results/page)
+OUTPUT_FILE   = "openomb_flags.xlsx"
+REQUEST_DELAY = 0.3     # Seconds between API calls (be polite to the server)
+# ─────────────────────────────────────────────────────────────────────────────
+ 
+# ── FLAG DEFINITIONS ──────────────────────────────────────────────────────────
+FLAGS = {
+    "EO_FOOTNOTE":        ("EO Footnote",         "FFD7263D"),  # red
+    "SPENDPLAN_FOOTNOTE": ("Spendplan Footnote",   "FFFF922B"),  # orange
+    "UNALLOCATED":        ("Unallocated",          "FFFFE066"),  # yellow
+    "CATEGORY_C":         ("Category C",           "FF74C0FC"),  # blue
+    "Q4_APPORTIONMENT":   ("Q4 Apportionment",     "FFB197FC"),  # purple
+    "OBLIGATION_FREEZE":  ("Obligation Freeze",    "FFFF6B6B"),  # coral
+}
+ 
+# Keywords used to detect each flag in footnote/file text
+DETECT = {
+    "UNALLOCATED":      re.compile(r"\bunalloc", re.I),
+    "CATEGORY_C":       re.compile(r"\bcat(egory)?\s*c\b", re.I),
+    "Q4_APPORTIONMENT": re.compile(r"\bquarter\s*(4|iv)\b|\bQ4\b|\bfourth\s*quarter\b", re.I),
+    "OBLIGATION_FREEZE": re.compile(
+        r"\b(obligation\s*freeze|freeze\s*obligation|salaries?\s*and\s*expenses|"
+        r"personnel\s*compe|payroll\s*only|no\s*new\s*(grant|contract)|"
+        r"basic\s*operations?\s*only)\b", re.I
+    ),
+}
+ 
+ 
+def get_session():
+    s = requests.Session()
+    s.headers.update({"Accept": "application/json", "User-Agent": "openomb-flag-tool/1.0"})
+    return s
+ 
+ 
+def fetch_page(session, page, year=None, agency_bureau=None):
+    params = {"limit": 50, "page": page, "sort": "approved_desc"}
+    if year:
+        params["year"] = year
+    if agency_bureau:
+        params["agencyBureau"] = agency_bureau
+ 
+    url = f"{BASE_URL}/api/v1/files/search"
+    resp = session.get(url, params=params, timeout=20)
+    resp.raise_for_status()
+    return resp.json()
+ 
+ 
+def fetch_file_detail(session, file_id):
+    url = f"{BASE_URL}/api/v1/files/{file_id}"
+    resp = session.get(url, params={"sourceData": "true"}, timeout=20)
+    resp.raise_for_status()
+    return resp.json()
+ 
+ 
+def detect_flags(file_record, detail=None):
+    """Return a list of flag keys that apply to this record."""
+    active = []
+    footnote_num = (file_record.get("footnoteNum") or "").upper()
+ 
+    # Footnote-type flags come directly from the API field
+    if "B" in footnote_num:
+        active.append("EO_FOOTNOTE")
+    if "A" in footnote_num:
+        active.append("SPENDPLAN_FOOTNOTE")
+ 
+    # Text-based flags: search over all text we have
+    search_text = " ".join([
+        str(file_record.get("account", "")),
+        str(file_record.get("tafs", "")),
+        str(file_record.get("notes", "")),
+        str(file_record.get("footnoteText", "")),
+    ])
+    if detail:
+        search_text += " " + str(detail)
+ 
+    for flag, pattern in DETECT.items():
+        if pattern.search(search_text):
+            active.append(flag)
+ 
+    return list(dict.fromkeys(active))  # deduplicate, preserve order
+ 
+ 
+def collect_records(max_pages=MAX_PAGES):
+    session = get_session()
+    records = []
+    pages_done = 0
+ 
+    print(f"Fetching from {BASE_URL} ...")
+    while pages_done < max_pages:
+        page = pages_done + 1
+        try:
+            data = fetch_page(session, page, year=YEAR, agency_bureau=AGENCY_BUREAU)
+        except Exception as e:
+            print(f"  Page {page}: error — {e}")
+            break
+ 
+        results = data.get("results", [])
+        if not results:
+            break
+ 
+        for r in results:
+            flags = detect_flags(r)
+            if flags:
+                records.append({
+                    "file_id":       r.get("id", ""),
+                    "approved":      r.get("approved", ""),
+                    "agency":        r.get("agencyName", ""),
+                    "bureau":        r.get("bureauName", ""),
+                    "account":       r.get("accountName", r.get("account", "")),
+                    "tafs":          r.get("tafs", ""),
+                    "footnote_type": r.get("footnoteNum", ""),
+                    "type":          r.get("apportionmentType", ""),
+                    "url":           f"{BASE_URL}/files/{r.get('id', '')}",
+                    "flags":         flags,
+                    "flag_labels":   ", ".join(FLAGS[f][0] for f in flags),
+                })
+ 
+        paging = data.get("paging", {})
+        total_pages = paging.get("pages", 1)
+        print(f"  Page {page}/{min(max_pages, total_pages)}: "
+              f"{len(results)} results, {len([r for r in results])} checked")
+ 
+        pages_done += 1
+        if page >= total_pages:
+            break
+        time.sleep(REQUEST_DELAY)
+ 
+    print(f"Found {len(records)} flagged records.")
+    return records
+ 
+ 
+# ── EXCEL BUILDER ─────────────────────────────────────────────────────────────
+HEADERS = [
+    "File ID", "Approved Date", "Agency", "Bureau", "Account", "TAFS",
+    "Footnote Type", "Apportionment Type", "Flags", "Link",
+    # One column per flag type
+    *[FLAGS[k][0] for k in FLAGS],
+]
+ 
+THIN_BORDER = Border(
+    left=Side(style="thin", color="FFD0D0D0"),
+    right=Side(style="thin", color="FFD0D0D0"),
+    top=Side(style="thin", color="FFD0D0D0"),
+    bottom=Side(style="thin", color="FFD0D0D0"),
+)
+ 
+HEADER_FILL  = PatternFill("solid", fgColor="FF1F3A5F")
+HEADER_FONT  = Font(bold=True, color="FFFFFFFF", name="Arial", size=10)
+BODY_FONT    = Font(name="Arial", size=10)
+ALT_FILL     = PatternFill("solid", fgColor="FFF5F5F5")
+CHECK_FONT   = Font(name="Arial", size=10, bold=True)
+ 
+ 
+def build_excel(records):
+    wb = Workbook()
+ 
+    # ── Sheet 1: Flagged Records ───────────────────────────────────────────────
+    ws = wb.active
+    ws.title = "Flagged Apportionments"
+    ws.freeze_panes = "A2"
+ 
+    # Header row
+    for col, h in enumerate(HEADERS, 1):
+        cell = ws.cell(row=1, column=col, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = THIN_BORDER
+    ws.row_dimensions[1].height = 32
+ 
+    # Data rows
+    flag_keys = list(FLAGS.keys())
+    for row_i, rec in enumerate(records, 2):
+        alt = (row_i % 2 == 0)
+        base_fill = ALT_FILL if alt else PatternFill("solid", fgColor="FFFFFFFF")
+ 
+        values = [
+            rec["file_id"],
+            rec["approved"],
+            rec["agency"],
+            rec["bureau"],
+            rec["account"],
+            rec["tafs"],
+            rec["footnote_type"],
+            rec["type"],
+            rec["flag_labels"],
+            rec["url"],
+            *["✓" if k in rec["flags"] else "" for k in flag_keys],
+        ]
+ 
+        for col_i, val in enumerate(values, 1):
+            cell = ws.cell(row=row_i, column=col_i, value=val)
+            cell.font = BODY_FONT
+            cell.alignment = Alignment(vertical="center", wrap_text=False)
+            cell.border = THIN_BORDER
+ 
+            # Colour the flag-indicator columns
+            col_name = HEADERS[col_i - 1]
+            flag_match = next((k for k, (lbl, _) in FLAGS.items() if lbl == col_name), None)
+            if flag_match and val == "✓":
+                _, hex_color = FLAGS[flag_match]
+                cell.fill = PatternFill("solid", fgColor=hex_color)
+                cell.font = Font(name="Arial", size=10, bold=True)
+            elif col_i == len(HEADERS) - len(FLAGS) + 1:  # "Flags" summary col
+                cell.fill = PatternFill("solid", fgColor="FFFFF3CD")
+            else:
+                cell.fill = base_fill
+ 
+    # Column widths
+    col_widths = [12, 14, 28, 28, 40, 22, 14, 18, 48, 50,
+                  *[16] * len(FLAGS)]
+    for i, w in enumerate(col_widths, 1):
+        ws.column_dimensions[get_column_letter(i)].width = w
+ 
+    # Auto-filter
+    ws.auto_filter.ref = ws.dimensions
+ 
+    # ── Sheet 2: Legend ────────────────────────────────────────────────────────
+    leg = wb.create_sheet("Flag Legend")
+    leg_headers = ["Flag", "Color", "What it means"]
+    for col, h in enumerate(leg_headers, 1):
+        cell = leg.cell(row=1, column=col, value=h)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center")
+ 
+    descriptions = {
+        "EO_FOOTNOTE":        "Footnote type B: Executive Order footnote — enforceable under federal law; "
+                              "OMB can apply EO policy directly to agency funding.",
+        "SPENDPLAN_FOOTNOTE": "Footnote type A: Spending plan required. Newer variants require OMB approval "
+                              "before funds can be obligated AND restrict spending to OMB-approved plan.",
+        "UNALLOCATED":        "Funds marked unallocated: unavailable for the agency to spend for purposes "
+                              "Congress outlined in law.",
+        "CATEGORY_C":         "Category C: Funds set aside for future fiscal years rather than current-year "
+                              "use. Can be used to delay or effectively reduce available funding.",
+        "Q4_APPORTIONMENT":   "Large portion of funding held until Q4 (July–Sept). Agencies cannot use money "
+                              "until very late in the fiscal year, compressing spending windows.",
+        "OBLIGATION_FREEZE":  "Obligation freeze language detected: spending limited to salaries, payroll, "
+                              "or legally required expenses — blocking new grants, contracts, or program work.",
+    }
+    for row_i, (key, (label, color)) in enumerate(FLAGS.items(), 2):
+        leg.cell(row=row_i, column=1, value=label).font = Font(name="Arial", size=10)
+        swatch = leg.cell(row=row_i, column=2, value="  ")
+        swatch.fill = PatternFill("solid", fgColor=color)
+        desc_cell = leg.cell(row=row_i, column=3, value=descriptions[key])
+        desc_cell.font = Font(name="Arial", size=10)
+        desc_cell.alignment = Alignment(wrap_text=True)
+        leg.row_dimensions[row_i].height = 42
+ 
+    leg.column_dimensions["A"].width = 22
+    leg.column_dimensions["B"].width = 10
+    leg.column_dimensions["C"].width = 80
+ 
+    # ── Sheet 3: Summary ───────────────────────────────────────────────────────
+    summ = wb.create_sheet("Summary")
+    summ["A1"] = "Flag"
+    summ["B1"] = "Count"
+    for col in ["A", "B"]:
+        cell = summ[f"{col}1"]
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(horizontal="center")
+ 
+    flag_counts = {k: 0 for k in FLAGS}
+    for rec in records:
+        for f in rec["flags"]:
+            flag_counts[f] += 1
+ 
+    for row_i, (key, (label, color)) in enumerate(FLAGS.items(), 2):
+        a = summ.cell(row=row_i, column=1, value=label)
+        a.fill = PatternFill("solid", fgColor=color)
+        a.font = Font(name="Arial", size=10, bold=True)
+        summ.cell(row=row_i, column=2, value=flag_counts[key]).font = Font(name="Arial", size=10)
+ 
+    row_total = len(FLAGS) + 2
+    summ.cell(row=row_total, column=1, value="TOTAL FLAGGED FILES").font = Font(name="Arial", size=10, bold=True)
+    summ.cell(row=row_total, column=2, value=len(records)).font = Font(name="Arial", size=10, bold=True)
+ 
+    run_time = datetime.now().strftime("%Y-%m-%d %H:%M")
+    summ.cell(row=row_total + 2, column=1,
+              value=f"Generated: {run_time}  |  Source: {BASE_URL}  |  Pages fetched: {MAX_PAGES}").font = \
+        Font(name="Arial", size=9, color="FF666666")
+ 
+    summ.column_dimensions["A"].width = 26
+    summ.column_dimensions["B"].width = 12
+ 
+    wb.save(OUTPUT_FILE)
+    print(f"Saved → {OUTPUT_FILE}")
+ 
+ 
+if __name__ == "__main__":
+    records = collect_records()
+    if records:
+        build_excel(records)
+    else:
+        print("No flagged records found. Try expanding MAX_PAGES or removing YEAR/AGENCY_BUREAU filters.")
+ 
